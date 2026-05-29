@@ -1,92 +1,287 @@
-# llvm-xtensa
+# Xtensa RJ LLVM Integration
 
+这个子工程把 Xtensa RJ/Vastai341 的 LLVM IR/MLIR translate 级支持打包成可复用交付物。它应该作为独立子目录放在更大的工程里，顶层可以继续放其他内容。
 
+当前目标只覆盖：
 
-## Getting started
+- 识别并保留 RJ custom dtype 为 LLVM `TargetExtType`，例如 `target("_TIE_xtbool4")`。
+- 解析并生成 `llvm.Tensilica.*` intrinsic declaration/call。
+- 支持带 Xtensa LLVM dialect 的 MLIR 经过 `mlir-translate` 生成包含 Xtensa intrinsic 的 LLVM IR。
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+当前不覆盖：
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+- SelectionDAG、EVT/MVT legalize。
+- Xtensa intrinsic 到机器码的正确性。
+- 后端优化 pass。
+- 硬件运行和 benchmark。
 
-## Add your files
+## 目录
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/ee/gitlab-basics/add-file.html#add-a-file-using-the-command-line) or push an existing Git repository with the following command:
-
+```text
+llvm-xtensa-rj/
+  README.md
+  docs/
+  patches/
+    llvm-v341-xtensa-rj-core.patch
+  plugins/
+    xtensa-rj-ir-plugin/
+  scripts/
+    apply-llvm-patch.sh
+    bootstrap-dev-and-test.sh
+    build-plugin.sh
+    configure-llvm.sh
+    create-dev-worktree.sh
+    run-plugin-smoke.sh
+    run-tests.sh
+  tests/
+    plugin/xtensa_abs.ll
+  third_party/
+    xtensa-llvm-target/
 ```
-cd existing_repo
-git remote add origin http://192.168.20.70/ai-infra/llvm-xtensa.git
-git branch -M main
-git push -uf origin main
+
+## 内容
+
+- `patches/llvm-v341-xtensa-rj-core.patch`
+  - 应用到 `llvm-project` 的小 core patch。
+  - 提供 target-owned intrinsic registry、`TargetExt` intrinsic descriptor、外部 Xtensa target CMake hook、`mlir-translate` target-info 初始化，以及 MLIR `_TIE_` shorthand parser。
+- `third_party/xtensa-llvm-target`
+  - 外部 Xtensa target 源码和 RJ-2025.5 Vastai341 generated files。
+  - 拥有 `llvm.Tensilica.*` intrinsic name table、Cadence RJ IIT decoder、`_TIE_*` custom dtype 表和 smoke tests。
+- `plugins/xtensa-rj-ir-plugin`
+  - 可单独编译的 LLVM pass plugin。
+  - 当前是 IR inspection plugin，用于验证 `opt -load-pass-plugin` 外部 plugin 编译/加载链路。
+  - 兼容 v341/LLVM 23 的 `llvm/Plugins/PassPlugin.h`，也保留旧 LLVM 的 `llvm/Passes/PassPlugin.h` 回退。
+- `scripts`
+  - 应用 patch、创建 dev worktree、配置/构建 LLVM、构建 plugin、运行测试。
+
+## 一键验证
+
+先进入这个子工程目录：
+
+```bash
+cd llvm-xtensa-rj
 ```
 
-## Integrate with your tools
+基于已有 `llvm-project` 创建 dev worktree、应用 patch、编译并运行测试：
 
-- [ ] [Set up project integrations](http://192.168.20.70/ai-infra/llvm-xtensa/-/settings/integrations)
+```bash
+./scripts/bootstrap-dev-and-test.sh ../llvm-project ../llvm-project-dev
+```
 
-## Collaborate with your team
+如果不传第二个参数，worktree 默认使用第一个参数加 `-dev` 后缀：
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Automatically merge when pipeline succeeds](https://docs.gitlab.com/ee/user/project/merge_requests/merge_when_pipeline_succeeds.html)
+```bash
+./scripts/bootstrap-dev-and-test.sh ../llvm-project
+```
 
-## Test and Deploy
+默认测试 build root 是：
 
-Use the built-in continuous integration in GitLab.
+```text
+build/tests
+```
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/index.html)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing(SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+可通过环境变量改掉：
 
-***
+```bash
+TEST_BUILD_ROOT=build/my-tests \
+  ./scripts/bootstrap-dev-and-test.sh ../llvm-project ../llvm-project-dev
+```
 
-# Editing this README
+## 分步执行
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!).  Thank you to [makeareadme.com](https://www.makeareadme.com/) for this template.
+### 1. 创建 dev worktree
 
-## Suggestions for a good README
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+```bash
+./scripts/create-dev-worktree.sh ../llvm-project ../llvm-project-dev
+```
 
-## Name
-Choose a self-explaining name for your project.
+默认 base commit：
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+```text
+66395ad94c3283d938a2957e7c7b439711764680
+```
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+可覆盖：
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+```bash
+BASE_COMMIT=<llvm-commit> BRANCH_NAME=dev \
+  ./scripts/create-dev-worktree.sh ../llvm-project ../llvm-project-dev
+```
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+### 2. 应用 LLVM core patch
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+```bash
+./scripts/apply-llvm-patch.sh ../llvm-project-dev
+```
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+这个 patch 只改 LLVM/MLIR 的通用接入点，不包含 RJ generated data。RJ generated data 保留在：
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+```text
+third_party/xtensa-llvm-target
+```
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+### 3. 配置 LLVM
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+```bash
+BUILD_DIR=build/llvm \
+  ./scripts/configure-llvm.sh ../llvm-project-dev
+```
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+核心 CMake 参数等价于：
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+```bash
+cmake -S ../llvm-project-dev/llvm \
+  -B build/llvm \
+  -G Ninja \
+  -DLLVM_TARGETS_TO_BUILD=X86 \
+  -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=Xtensa \
+  -DLLVM_EXTERNAL_XTENSA_SOURCE_DIR=third_party/xtensa-llvm-target \
+  -DLLVM_ENABLE_PROJECTS=mlir \
+  -DLLVM_ENABLE_RUNTIMES='' \
+  -DCMAKE_BUILD_TYPE=Release
+```
 
-## License
-For open source projects, say how it is licensed.
+### 4. 编译需要的 LLVM 工具
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+```bash
+ninja -C build/llvm \
+  mlir-translate FileCheck llvm-config opt llc IRTests
+```
+
+### 5. 单独编译 pass plugin
+
+```bash
+./scripts/build-plugin.sh build/llvm
+```
+
+plugin 工程本身不依赖 Xtensa patch 的私有接口。它只依赖 LLVM pass plugin API，因此可以作为独立 CMake 工程编译：
+
+```bash
+cmake -S plugins/xtensa-rj-ir-plugin \
+  -B build/xtensa-rj-plugin \
+  -G Ninja \
+  -DLLVM_DIR=build/llvm/lib/cmake/llvm \
+  -DCMAKE_BUILD_TYPE=Release
+ninja -C build/xtensa-rj-plugin XtensaRJIRPlugin
+```
+
+### 6. 跑 pass plugin smoke
+
+```bash
+LLVM_BUILD_DIR=build/llvm \
+PLUGIN_BUILD_DIR=build/xtensa-rj-plugin \
+  ./scripts/run-plugin-smoke.sh
+```
+
+期望输出包含：
+
+```text
+xtensa-rj-ir-plugin: declarations=1 calls=1
+Xtensa RJ pass plugin smoke passed
+```
+
+## 完整测试
+
+```bash
+./scripts/run-tests.sh ../llvm-project-dev
+```
+
+测试内容：
+
+- `smoke-v341-external-target.sh`
+  - 外部 Xtensa target CMake 接入。
+  - `llc --version` 能看到 `xtensa`。
+  - 简单 `i32 add` 能 lowering 到 Xtensa asm。
+  - `llvm.Tensilica.ABS` lookup/type decode 为 `i32 (i32)`。
+  - `llvm.Tensilica.ALL4` decode 为 `target("_TIE_xtbool") (target("_TIE_xtbool4"))`。
+  - 枚举全部 RJ intrinsic：`rj_intrinsics=4820`。
+  - 解码 custom descriptor：`custom_descriptors=9846`。
+  - `TargetIntrinsicRegistryTest.*` 三个 IR unit tests 通过。
+- `smoke-v341-mlir-translate.sh`
+  - `llvm.call_intrinsic "llvm.Tensilica.ABS"` translate 到 LLVM IR call。
+  - canonical `!llvm.target<"_TIE_xtbool4">` translate 到 `target("_TIE_xtbool4")`。
+  - legacy shorthand `!llvm._TIE_xtbool4` 也能 parse/translate。
+- `smoke-v341-mlir-translate-all.sh`
+  - 全量生成 4820 个 `llvm.Tensilica.*` intrinsic wrapper。
+  - 全量 translate 到 LLVM IR。
+  - 识别 `overloaded=1933`。
+  - 覆盖 69 个 generated `_TIE_*` dtype。
+  - LLVM IR 中的 dtype set 与 RJ generated custom dtype table 完全一致。
+- `smoke-rj-generation.sh`
+  - 从 RJ-2025.5 Cadence 工具重新生成 Vastai341 td/inc 文件。
+- pass plugin smoke
+  - 单独 CMake 编译 `XtensaRJIRPlugin`。
+  - `opt -load-pass-plugin` 加载并执行 `xtensa-rj-count-intrinsics`。
+- 质量检查
+  - `git diff --check`。
+  - `bash -n` 检查所有测试/打包脚本。
+
+关键期望输出：
+
+```text
+rj_intrinsics=4820 custom_descriptors=9846
+TargetIntrinsicRegistryTest.*: 3 tests passed
+Xtensa MLIR LLVM dialect translate smoke passed
+generated_intrinsics=4820 overloaded=1933 custom_signature_intrinsics=67 unique_target_ext_types=69
+translated_intrinsic_calls=4820 generated_custom_dtypes=69 translated_target_ext_types=69
+RJ Vastai341 generation smoke passed
+xtensa-rj-ir-plugin: declarations=1 calls=1
+iree-vacc Xtensa RJ test suite passed
+```
+
+本次已验证的覆盖数字：
+
+```text
+rj_intrinsics=4820
+custom_descriptors=9846
+overloaded=1933
+custom_signature_intrinsics=67
+generated_custom_dtypes=69
+translated_intrinsic_calls=4820
+translated_target_ext_types=69
+pass plugin smoke: declarations=1 calls=1
+```
+
+## 从上游 LLVM 源码开始
+
+后续如果要从上游重新拉源码：
+
+```bash
+git clone <llvm-project-url> llvm-project
+cd llvm-project
+git checkout 66395ad94c3283d938a2957e7c7b439711764680
+git switch -c dev
+cd ../llvm-xtensa-rj
+
+./scripts/apply-llvm-patch.sh ../llvm-project
+./scripts/run-tests.sh ../llvm-project
+```
+
+或者只配置和编译：
+
+```bash
+./scripts/apply-llvm-patch.sh ../llvm-project
+BUILD_DIR=build/llvm ./scripts/configure-llvm.sh ../llvm-project
+ninja -C build/llvm mlir-translate FileCheck llvm-config opt
+```
+
+## 为什么不是纯 pass plugin
+
+LLVM pass plugin 可以在 `opt` 或 pass pipeline 中增加 pass，但不能给已经构建好的 `mlir-translate`/`llc` 动态补上：
+
+- `Intrinsic::lookupIntrinsicID` 的名字解析路径。
+- intrinsic type encoding decoder。
+- `Intrinsic::getType` 使用的 target-owned signature。
+- target info 初始化入口。
+- target generated TableGen/MC/CodeGen component。
+
+所以当前采用：
+
+```text
+LLVM core 小 patch
+  + external Xtensa target
+  + standalone pass plugin
+  + tests
+```
+
+这样 Xtensa/RJ 的可变部分在外部 target 中维护，LLVM 主工程只保留通用 hook。

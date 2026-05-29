@@ -1,0 +1,41 @@
+/**************** Auto-generated. Do not modify!!! ****************/
+
+#ifdef GET_VEC_TYPES
+#undef GET_VEC_TYPES
+
+  // TypeID, BitWidth, NumElems, Alignment(in bytes)
+  {llvm::Type::HalfTyID, 16, 128, 128},
+  {llvm::Type::FloatTyID, 32, 128, 128},
+  {llvm::Type::IntegerTyID, 1, 128, 16},
+  {llvm::Type::IntegerTyID, 16, 128, 128},
+  {llvm::Type::IntegerTyID, 32, 128, 128},
+  {llvm::Type::IntegerTyID, 64, 128, 256},
+  {llvm::Type::IntegerTyID, 8, 128, 128},
+  {llvm::Type::IntegerTyID, 1, 16, 2},
+  {llvm::Type::IntegerTyID, 64, 16, 128},
+  {llvm::Type::IntegerTyID, 1, 1, 1},
+  {llvm::Type::IntegerTyID, 16, 1, 2},
+  {llvm::Type::IntegerTyID, 32, 1, 4},
+  {llvm::Type::IntegerTyID, 8, 1, 1},
+  {llvm::Type::HalfTyID, 16, 32, 64},
+  {llvm::Type::FloatTyID, 32, 32, 128},
+  {llvm::Type::IntegerTyID, 1, 32, 4},
+  {llvm::Type::IntegerTyID, 16, 32, 64},
+  {llvm::Type::IntegerTyID, 32, 32, 128},
+  {llvm::Type::IntegerTyID, 64, 32, 256},
+  {llvm::Type::HalfTyID, 16, 64, 128},
+  {llvm::Type::FloatTyID, 32, 64, 128},
+  {llvm::Type::IntegerTyID, 1, 64, 8},
+  {llvm::Type::IntegerTyID, 16, 64, 128},
+  {llvm::Type::IntegerTyID, 32, 64, 128},
+  {llvm::Type::IntegerTyID, 64, 64, 256},
+  {llvm::Type::IntegerTyID, 8, 64, 64},
+#endif // GET_VEC_TYPES
+
+#ifdef GET_PROMOTED_VEC_TYPES
+#undef GET_PROMOTED_VEC_TYPES
+
+  // Type, BitWidth, NumElems, Promoted Type, BitWidth, NumElems
+  {llvm::Type::IntegerTyID, 16, 32, llvm::Type::IntegerTyID, 32, 32},
+  {llvm::Type::IntegerTyID, 8, 64, llvm::Type::IntegerTyID, 16, 64},
+#endif // GET_PROMOTED_VEC_TYPES

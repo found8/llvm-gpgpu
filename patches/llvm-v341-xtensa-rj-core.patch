@@ -1,0 +1,734 @@
+diff --git a/llvm/CMakeLists.txt b/llvm/CMakeLists.txt
+index 420774b629b8..47d0b4f15f15 100644
+--- a/llvm/CMakeLists.txt
++++ b/llvm/CMakeLists.txt
+@@ -1090,7 +1090,12 @@ set(LLVM_ENUM_DISASSEMBLERS "")
+ set(LLVM_ENUM_TARGETMCAS "")
+ set(LLVM_ENUM_EXEGESIS "")
+ foreach(t ${LLVM_TARGETS_TO_BUILD})
+-  set( td ${LLVM_MAIN_SRC_DIR}/lib/Target/${t} )
++  string(TOUPPER ${t} T_UPPER)
++  if(LLVM_EXTERNAL_${T_UPPER}_SOURCE_DIR)
++    set(td ${LLVM_EXTERNAL_${T_UPPER}_SOURCE_DIR})
++  else()
++    set(td ${LLVM_MAIN_SRC_DIR}/lib/Target/${t})
++  endif()
+ 
+   # Make sure that any experimental targets were passed via
+   # LLVM_EXPERIMENTAL_TARGETS_TO_BUILD, not LLVM_TARGETS_TO_BUILD.
+@@ -1109,7 +1114,6 @@ foreach(t ${LLVM_TARGETS_TO_BUILD})
+     endif()
+   else()
+     set(LLVM_ENUM_TARGETS "${LLVM_ENUM_TARGETS}LLVM_TARGET(${t})\n")
+-    string(TOUPPER ${t} T_UPPER)
+     set(LLVM_HAS_${T_UPPER}_TARGET 1)
+   endif()
+ 
+diff --git a/llvm/include/llvm/IR/Intrinsics.h b/llvm/include/llvm/IR/Intrinsics.h
+index 5aecec9fd592..31b7ce78ded7 100644
+--- a/llvm/include/llvm/IR/Intrinsics.h
++++ b/llvm/include/llvm/IR/Intrinsics.h
+@@ -91,6 +91,12 @@ namespace Intrinsic {
+ 
+   LLVM_ABI ID lookupIntrinsicID(StringRef Name);
+ 
++  /// Look up an intrinsic name in a target-owned intrinsic name table.
++  /// Returns the table index, or -1 if \p Name is not an exact match and is not
++  /// a dotted overload suffix of a table entry.
++  LLVM_ABI int lookupLLVMIntrinsicByName(ArrayRef<const char *> NameTable,
++                                         StringRef Name);
++
+   /// Return the attributes for an intrinsic.
+   LLVM_ABI AttributeList getAttributes(LLVMContext &C, ID id, FunctionType *FT);
+ 
+@@ -177,6 +183,7 @@ namespace Intrinsic {
+       Subdivide2Argument,
+       Subdivide4Argument,
+       VecOfBitcastsToInt,
++      TargetExt,
+       AMX,
+       PPCQuad,
+       AArch64Svcount,
+@@ -188,6 +195,7 @@ namespace Intrinsic {
+       unsigned Pointer_AddressSpace;
+       unsigned Struct_NumElements;
+       unsigned Argument_Info;
++      const char *TargetExt_Name;
+       ElementCount Vector_Width;
+     };
+ 
+@@ -246,6 +254,12 @@ namespace Intrinsic {
+       Result.Vector_Width = ElementCount::get(Width, IsScalable);
+       return Result;
+     }
++
++    static IITDescriptor getTargetExt(const char *Name) {
++      IITDescriptor Result = {TargetExt, {0}};
++      Result.TargetExt_Name = Name;
++      return Result;
++    }
+   };
+ 
+   /// Return the IIT table descriptor for the specified intrinsic into an array
+diff --git a/llvm/lib/IR/CMakeLists.txt b/llvm/lib/IR/CMakeLists.txt
+index 08bac979d4c9..38f43d7028c5 100644
+--- a/llvm/lib/IR/CMakeLists.txt
++++ b/llvm/lib/IR/CMakeLists.txt
+@@ -68,6 +68,7 @@ add_llvm_component_library(LLVMCore
+   ReplaceConstant.cpp
+   Statepoint.cpp
+   StructuralHash.cpp
++  TargetIntrinsicRegistry.cpp
+   Type.cpp
+   TypedPointerType.cpp
+   TypeFinder.cpp
+diff --git a/llvm/lib/IR/Intrinsics.cpp b/llvm/lib/IR/Intrinsics.cpp
+index 186bd1edb8c5..6354b34e606f 100644
+--- a/llvm/lib/IR/Intrinsics.cpp
++++ b/llvm/lib/IR/Intrinsics.cpp
+@@ -33,7 +33,10 @@
+ #include "llvm/IR/IntrinsicsXCore.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/IR/NVVMIntrinsicUtils.h"
++#include "llvm/IR/TargetIntrinsicRegistry.h"
+ #include "llvm/IR/Type.h"
++#include "llvm/Support/ErrorHandling.h"
++#include <type_traits>
+ 
+ using namespace llvm;
+ 
+@@ -41,12 +44,33 @@ using namespace llvm;
+ #define GET_INTRINSIC_NAME_TABLE
+ #include "llvm/IR/IntrinsicImpl.inc"
+ 
++static bool isTargetRegisteredIntrinsic(Intrinsic::ID id) {
++  return id >= Intrinsic::num_intrinsics;
++}
++
++static StringRef getTargetRegisteredIntrinsicName(Intrinsic::ID id) {
++  auto GetName = TargetIntrinsicRegistry::TargetGetIntrinsicName();
++  assert(GetName && "No target intrinsic name callback registered");
++  const char *Name = GetName(id);
++  assert(Name && "Invalid target intrinsic ID");
++  return StringRef(Name);
++}
++
+ StringRef Intrinsic::getBaseName(ID id) {
++  if (isTargetRegisteredIntrinsic(id))
++    return getTargetRegisteredIntrinsicName(id);
++
+   assert(id < num_intrinsics && "Invalid intrinsic ID!");
+   return IntrinsicNameTable[IntrinsicNameOffsetTable[id]];
+ }
+ 
+ StringRef Intrinsic::getName(ID id) {
++  if (isTargetRegisteredIntrinsic(id)) {
++    assert(!Intrinsic::isOverloaded(id) &&
++           "This version of getName does not support overloading");
++    return getTargetRegisteredIntrinsicName(id);
++  }
++
+   assert(id < num_intrinsics && "Invalid intrinsic ID!");
+   assert(!Intrinsic::isOverloaded(id) &&
+          "This version of getName does not support overloading");
+@@ -155,7 +179,9 @@ static std::string getIntrinsicNameImpl(Intrinsic::ID Id, ArrayRef<Type *> Tys,
+                                         Module *M, FunctionType *FT,
+                                         bool EarlyModuleCheck) {
+ 
+-  assert(Id < Intrinsic::num_intrinsics && "Invalid intrinsic ID!");
++  assert((Id < Intrinsic::num_intrinsics ||
++          TargetIntrinsicRegistry::TargetGetIntrinsicName()) &&
++         "Invalid intrinsic ID!");
+   assert((Tys.empty() || Intrinsic::isOverloaded(Id)) &&
+          "This version of getName is for overloaded intrinsics only");
+   (void)EarlyModuleCheck;
+@@ -433,51 +459,53 @@ DecodeIITType(unsigned &NextElt, ArrayRef<unsigned char> Infos,
+ #define GET_INTRINSIC_GENERATOR_GLOBAL
+ #include "llvm/IR/IntrinsicImpl.inc"
+ 
+-void Intrinsic::getIntrinsicInfoTableEntries(
+-    ID id, SmallVectorImpl<IITDescriptor> &T) {
+-  // Note that `FixedEncodingTy` is defined in IntrinsicImpl.inc and can be
+-  // uint16_t or uint32_t based on the the value of `Use16BitFixedEncoding` in
+-  // IntrinsicEmitter.cpp.
++template <typename FixedEncodingTy>
++static void DecodeIITTableEntry(FixedEncodingTy TableVal,
++                                ArrayRef<unsigned char> IITLongEncodingTable,
++                                SmallVectorImpl<Intrinsic::IITDescriptor> &T) {
++  using UnsignedEncodingTy = std::make_unsigned_t<FixedEncodingTy>;
++  UnsignedEncodingTy UTableVal = static_cast<UnsignedEncodingTy>(TableVal);
++
+   constexpr unsigned FixedEncodingBits = sizeof(FixedEncodingTy) * CHAR_BIT;
+   constexpr unsigned MSBPosition = FixedEncodingBits - 1;
+-  // Mask with all bits 1 except the most significant bit.
+-  constexpr unsigned Mask = (1U << MSBPosition) - 1;
++  const UnsignedEncodingTy Mask =
++      (UnsignedEncodingTy(1) << MSBPosition) - 1;
+ 
+-  FixedEncodingTy TableVal = IIT_Table[id - 1];
+-
+-  // Array to hold the inlined fixed encoding values expanded from nibbles to
+-  // bytes. Its size can be be atmost FixedEncodingBits / 4 i.e., number
+-  // of nibbles that can fit in `FixedEncodingTy`.
+   unsigned char IITValues[FixedEncodingBits / 4];
+ 
+   ArrayRef<unsigned char> IITEntries;
+   unsigned NextElt = 0;
+-  // Check to see if the intrinsic's type was inlined in the fixed encoding
+-  // table.
+-  if (TableVal >> MSBPosition) {
+-    // This is an offset into the IIT_LongEncodingTable.
+-    IITEntries = IIT_LongEncodingTable;
+-
+-    // Strip sentinel bit.
+-    NextElt = TableVal & Mask;
++  if (UTableVal >> MSBPosition) {
++    IITEntries = IITLongEncodingTable;
++    NextElt = UTableVal & Mask;
+   } else {
+-    // If the entry was encoded into a single word in the table itself, decode
+-    // it from an array of nibbles to an array of bytes.
+     do {
+-      IITValues[NextElt++] = TableVal & 0xF;
+-      TableVal >>= 4;
+-    } while (TableVal);
++      IITValues[NextElt++] = UTableVal & 0xF;
++      UTableVal >>= 4;
++    } while (UTableVal);
+ 
+     IITEntries = ArrayRef(IITValues).take_front(NextElt);
+     NextElt = 0;
+   }
+ 
+-  // Okay, decode the table into the output vector of IITDescriptors.
+   DecodeIITType(NextElt, IITEntries, IIT_Done, T);
+   while (NextElt != IITEntries.size() && IITEntries[NextElt] != 0)
+     DecodeIITType(NextElt, IITEntries, IIT_Done, T);
+ }
+ 
++void Intrinsic::getIntrinsicInfoTableEntries(
++    ID id, SmallVectorImpl<IITDescriptor> &T) {
++  if (isTargetRegisteredIntrinsic(id)) {
++    if (auto Decode = TargetIntrinsicRegistry::TargetDecodeIntrinsicInfo())
++      if (Decode(id, T))
++        return;
++    report_fatal_error("target intrinsic type decoder is not registered or "
++                       "failed to decode the intrinsic");
++  }
++
++  DecodeIITTableEntry(IIT_Table[id - 1], ArrayRef(IIT_LongEncodingTable), T);
++}
++
+ static Type *DecodeFixedType(ArrayRef<Intrinsic::IITDescriptor> &Infos,
+                              ArrayRef<Type *> Tys, LLVMContext &Context) {
+   using namespace Intrinsic;
+@@ -512,6 +540,8 @@ static Type *DecodeFixedType(ArrayRef<Intrinsic::IITDescriptor> &Infos,
+     return Type::getPPC_FP128Ty(Context);
+   case IITDescriptor::AArch64Svcount:
+     return TargetExtType::get(Context, "aarch64.svcount");
++  case IITDescriptor::TargetExt:
++    return TargetExtType::get(Context, D.TargetExt_Name);
+ 
+   case IITDescriptor::Integer:
+     return IntegerType::get(Context, D.Integer_Width);
+@@ -604,11 +634,21 @@ FunctionType *Intrinsic::getType(LLVMContext &Context, ID id,
+ }
+ 
+ bool Intrinsic::isOverloaded(ID id) {
++  if (isTargetRegisteredIntrinsic(id)) {
++    if (auto IsOverloaded =
++            TargetIntrinsicRegistry::TargetIsIntrinsicOverloaded())
++      return IsOverloaded(id);
++    return false;
++  }
++
+ #define GET_INTRINSIC_OVERLOAD_TABLE
+ #include "llvm/IR/IntrinsicImpl.inc"
+ }
+ 
+ bool Intrinsic::hasPrettyPrintedArgs(ID id){
++  if (isTargetRegisteredIntrinsic(id))
++    return false;
++
+ #define GET_INTRINSIC_PRETTY_PRINT_TABLE
+ #include "llvm/IR/IntrinsicImpl.inc"
+ }
+@@ -682,6 +722,26 @@ static int lookupLLVMIntrinsicByName(ArrayRef<unsigned> NameOffsetTable,
+   return -1;
+ }
+ 
++int Intrinsic::lookupLLVMIntrinsicByName(ArrayRef<const char *> NameTable,
++                                         StringRef Name) {
++  assert(Name.starts_with("llvm.") && "Unexpected intrinsic prefix");
++
++  int PrefixMatch = -1;
++  size_t PrefixLength = 0;
++  for (auto [Idx, NameEntry] : enumerate(NameTable)) {
++    StringRef NameFound = NameEntry;
++    if (Name == NameFound)
++      return Idx;
++
++    if (Name.size() > NameFound.size() && Name.starts_with(NameFound) &&
++        Name[NameFound.size()] == '.' && NameFound.size() > PrefixLength) {
++      PrefixMatch = Idx;
++      PrefixLength = NameFound.size();
++    }
++  }
++  return PrefixMatch;
++}
++
+ /// Find the segment of \c IntrinsicNameOffsetTable for intrinsics with the same
+ /// target as \c Name, or the generic table if \c Name is not target specific.
+ ///
+@@ -708,9 +768,12 @@ findTargetSubtable(StringRef Name) {
+ /// function name.
+ Intrinsic::ID Intrinsic::lookupIntrinsicID(StringRef Name) {
+   auto [NameOffsetTable, Target] = findTargetSubtable(Name);
+-  int Idx = lookupLLVMIntrinsicByName(NameOffsetTable, Name, Target);
+-  if (Idx == -1)
++  int Idx = ::lookupLLVMIntrinsicByName(NameOffsetTable, Name, Target);
++  if (Idx == -1) {
++    if (auto Lookup = TargetIntrinsicRegistry::TargetLookupIntrinsicID())
++      return static_cast<Intrinsic::ID>(Lookup(Name));
+     return Intrinsic::not_intrinsic;
++  }
+ 
+   // Intrinsic IDs correspond to the location in IntrinsicNameTable, but we have
+   // an index into a sub-table.
+@@ -891,6 +954,9 @@ matchIntrinsicType(Type *Ty, ArrayRef<Intrinsic::IITDescriptor> &Infos,
+   case IITDescriptor::AArch64Svcount:
+     return !isa<TargetExtType>(Ty) ||
+            cast<TargetExtType>(Ty)->getName() != "aarch64.svcount";
++  case IITDescriptor::TargetExt:
++    return !isa<TargetExtType>(Ty) ||
++           cast<TargetExtType>(Ty)->getName() != D.TargetExt_Name;
+   case IITDescriptor::Vector: {
+     VectorType *VT = dyn_cast<VectorType>(Ty);
+     return !VT || VT->getElementCount() != D.Vector_Width ||
+diff --git a/llvm/lib/Target/CMakeLists.txt b/llvm/lib/Target/CMakeLists.txt
+index bcc13f942bf9..b28d82f055c8 100644
+--- a/llvm/lib/Target/CMakeLists.txt
++++ b/llvm/lib/Target/CMakeLists.txt
+@@ -33,7 +33,14 @@ endif()
+ 
+ foreach(t ${LLVM_TARGETS_TO_BUILD})
+   message(STATUS "Targeting ${t}")
+-  add_subdirectory(${t})
++  string(TOUPPER ${t} T_UPPER)
++  if(LLVM_EXTERNAL_${T_UPPER}_SOURCE_DIR)
++    message(STATUS "Using external ${t} target from ${LLVM_EXTERNAL_${T_UPPER}_SOURCE_DIR}")
++    add_subdirectory(${LLVM_EXTERNAL_${T_UPPER}_SOURCE_DIR}
++                     ${CMAKE_CURRENT_BINARY_DIR}/${t})
++  else()
++    add_subdirectory(${t})
++  endif()
+ endforeach()
+ 
+ # Currently we do not allow libraries from lib to reference targets directly.
+diff --git a/llvm/unittests/IR/CMakeLists.txt b/llvm/unittests/IR/CMakeLists.txt
+index d62ce66ef9d3..adef0a86dc5b 100644
+--- a/llvm/unittests/IR/CMakeLists.txt
++++ b/llvm/unittests/IR/CMakeLists.txt
+@@ -44,6 +44,7 @@ add_llvm_unittest(IRTests
+   PatternMatch.cpp
+   ShuffleVectorInstTest.cpp
+   StructuralHashTest.cpp
++  TargetIntrinsicRegistryTest.cpp
+   RuntimeLibcallsTest.cpp
+   TimePassesTest.cpp
+   TypesTest.cpp
+diff --git a/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp b/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp
+index 5a2b2f89d558..450d54caf171 100644
+--- a/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp
++++ b/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp
+@@ -778,6 +778,11 @@ AttributeList Intrinsic::getAttributes(LLVMContext &C, ID id,
+                                        FunctionType *FT) {{
+   if (id == 0)
+     return AttributeList();
++  if (id >= Intrinsic::num_intrinsics) {{
++    if (auto GetAttrs = TargetIntrinsicRegistry::TargetGetIntrinsicAttributes())
++      return GetAttrs(C, id);
++    return AttributeList();
++  }
+   auto [FnAttrID, ArgAttrID] = unpackID(IntrinsicsToAttributesMap[id - 1]);
+   using PairTy = std::pair<unsigned, AttributeSet>;
+   alignas(PairTy) char ASStorage[sizeof(PairTy) * {}];
+@@ -804,6 +809,11 @@ AttributeList Intrinsic::getAttributes(LLVMContext &C, ID id,
+ AttributeSet Intrinsic::getFnAttributes(LLVMContext &C, ID id) {{
+   if (id == 0)
+     return AttributeSet();
++  if (id >= Intrinsic::num_intrinsics) {{
++    if (auto GetAttrs = TargetIntrinsicRegistry::TargetGetIntrinsicAttributes())
++      return GetAttrs(C, id).getFnAttrs();
++    return AttributeSet();
++  }
+   auto [FnAttrID, _] = unpackID(IntrinsicsToAttributesMap[id - 1]);
+   if (FnAttrID == {})
+     return AttributeSet();
+diff --git a/mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp b/mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp
+index 705d07d3e6c4..fc6c04b38bfd 100644
+--- a/mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp
++++ b/mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp
+@@ -275,6 +275,9 @@ static Type dispatchParse(AsmParser &parser, bool allowAny = true) {
+       .Case("struct", [&] { return LLVMStructType::parse(parser); })
+       .Case("target", [&] { return LLVMTargetExtType::parse(parser); })
+       .Case("x86_amx", [&] { return LLVMX86AMXType::get(ctx); })
++      .StartsWith("_TIE_", [&] {
++        return LLVMTargetExtType::get(ctx, key, {}, {});
++      })
+       .Default([&] {
+         parser.emitError(keyLoc) << "unknown LLVM type: " << key;
+         return Type();
+diff --git a/mlir/tools/mlir-translate/CMakeLists.txt b/mlir/tools/mlir-translate/CMakeLists.txt
+index b356e04bb1dc..0658125f9966 100644
+--- a/mlir/tools/mlir-translate/CMakeLists.txt
++++ b/mlir/tools/mlir-translate/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ set(LLVM_LINK_COMPONENTS
++  AllTargetsInfos
+   Support
+   )
+ 
+diff --git a/mlir/tools/mlir-translate/mlir-translate.cpp b/mlir/tools/mlir-translate/mlir-translate.cpp
+index 9d2dd88d9488..ca8af51722b0 100644
+--- a/mlir/tools/mlir-translate/mlir-translate.cpp
++++ b/mlir/tools/mlir-translate/mlir-translate.cpp
+@@ -14,6 +14,7 @@
+ #include "mlir/InitAllTranslations.h"
+ #include "mlir/Support/LLVM.h"
+ #include "mlir/Tools/mlir-translate/MlirTranslateMain.h"
++#include "llvm/Support/TargetSelect.h"
+ 
+ using namespace mlir;
+ 
+@@ -37,6 +38,7 @@ static void registerTestTranslations() {
+ }
+ 
+ int main(int argc, char **argv) {
++  llvm::InitializeAllTargetInfos();
+   registerAllTranslations();
+   registerTestTranslations();
+   return failed(mlirTranslateMain(argc, argv, "MLIR Translation Testing Tool"));
+diff --git a/llvm/include/llvm/IR/TargetIntrinsicRegistry.h b/llvm/include/llvm/IR/TargetIntrinsicRegistry.h
+new file mode 100644
+index 000000000000..770ea3e25000
+--- /dev/null
++++ b/llvm/include/llvm/IR/TargetIntrinsicRegistry.h
+@@ -0,0 +1,64 @@
++//===- TargetIntrinsicRegistry.h - Target intrinsic extension ---*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file defines a small registry for targets that carry generated
++// intrinsic metadata outside LLVM's built-in Intrinsics.td table.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_IR_TARGETINTRINSICREGISTRY_H
++#define LLVM_IR_TARGETINTRINSICREGISTRY_H
++
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringRef.h"
++#include "llvm/IR/Attributes.h"
++#include "llvm/IR/Intrinsics.h"
++
++namespace llvm {
++
++class LLVMContext;
++
++class TargetIntrinsicRegistry {
++public:
++  using TargetLookupIntrinsicIDFunc = unsigned (*)(StringRef);
++  using TargetGetIntrinsicNameFunc = const char *(*)(unsigned);
++  using TargetIsIntrinsicOverloadedFunc = bool (*)(unsigned);
++  using TargetGetIntrinsicAttributesFunc = AttributeList (*)(LLVMContext &,
++                                                             unsigned);
++  using TargetDecodeIntrinsicInfoFunc =
++      bool (*)(unsigned, SmallVectorImpl<Intrinsic::IITDescriptor> &);
++
++  static void RegisterTargetLookupIntrinsicID(TargetLookupIntrinsicIDFunc F);
++  static TargetLookupIntrinsicIDFunc TargetLookupIntrinsicID();
++
++  static void RegisterTargetGetIntrinsicName(TargetGetIntrinsicNameFunc F);
++  static TargetGetIntrinsicNameFunc TargetGetIntrinsicName();
++
++  static void
++  RegisterTargetIsIntrinsicOverloaded(TargetIsIntrinsicOverloadedFunc F);
++  static TargetIsIntrinsicOverloadedFunc TargetIsIntrinsicOverloaded();
++
++  static void
++  RegisterTargetGetIntrinsicAttributes(TargetGetIntrinsicAttributesFunc F);
++  static TargetGetIntrinsicAttributesFunc TargetGetIntrinsicAttributes();
++
++  static void
++  RegisterTargetDecodeIntrinsicInfo(TargetDecodeIntrinsicInfoFunc F);
++  static TargetDecodeIntrinsicInfoFunc TargetDecodeIntrinsicInfo();
++
++private:
++  static TargetLookupIntrinsicIDFunc LookupIntrinsicIDFunc;
++  static TargetGetIntrinsicNameFunc GetIntrinsicNameFunc;
++  static TargetIsIntrinsicOverloadedFunc IsIntrinsicOverloadedFunc;
++  static TargetGetIntrinsicAttributesFunc GetIntrinsicAttributesFunc;
++  static TargetDecodeIntrinsicInfoFunc DecodeIntrinsicInfoFunc;
++};
++
++} // namespace llvm
++
++#endif // LLVM_IR_TARGETINTRINSICREGISTRY_H
+diff --git a/llvm/lib/IR/TargetIntrinsicRegistry.cpp b/llvm/lib/IR/TargetIntrinsicRegistry.cpp
+new file mode 100644
+index 000000000000..8e8ccfc90083
+--- /dev/null
++++ b/llvm/lib/IR/TargetIntrinsicRegistry.cpp
+@@ -0,0 +1,72 @@
++//===- TargetIntrinsicRegistry.cpp - Target intrinsic extension -----------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/IR/TargetIntrinsicRegistry.h"
++
++using namespace llvm;
++
++TargetIntrinsicRegistry::TargetLookupIntrinsicIDFunc
++    TargetIntrinsicRegistry::LookupIntrinsicIDFunc = nullptr;
++TargetIntrinsicRegistry::TargetGetIntrinsicNameFunc
++    TargetIntrinsicRegistry::GetIntrinsicNameFunc = nullptr;
++TargetIntrinsicRegistry::TargetIsIntrinsicOverloadedFunc
++    TargetIntrinsicRegistry::IsIntrinsicOverloadedFunc = nullptr;
++TargetIntrinsicRegistry::TargetGetIntrinsicAttributesFunc
++    TargetIntrinsicRegistry::GetIntrinsicAttributesFunc = nullptr;
++TargetIntrinsicRegistry::TargetDecodeIntrinsicInfoFunc
++    TargetIntrinsicRegistry::DecodeIntrinsicInfoFunc = nullptr;
++
++void TargetIntrinsicRegistry::RegisterTargetLookupIntrinsicID(
++    TargetLookupIntrinsicIDFunc F) {
++  LookupIntrinsicIDFunc = F;
++}
++
++TargetIntrinsicRegistry::TargetLookupIntrinsicIDFunc
++TargetIntrinsicRegistry::TargetLookupIntrinsicID() {
++  return LookupIntrinsicIDFunc;
++}
++
++void TargetIntrinsicRegistry::RegisterTargetGetIntrinsicName(
++    TargetGetIntrinsicNameFunc F) {
++  GetIntrinsicNameFunc = F;
++}
++
++TargetIntrinsicRegistry::TargetGetIntrinsicNameFunc
++TargetIntrinsicRegistry::TargetGetIntrinsicName() {
++  return GetIntrinsicNameFunc;
++}
++
++void TargetIntrinsicRegistry::RegisterTargetIsIntrinsicOverloaded(
++    TargetIsIntrinsicOverloadedFunc F) {
++  IsIntrinsicOverloadedFunc = F;
++}
++
++TargetIntrinsicRegistry::TargetIsIntrinsicOverloadedFunc
++TargetIntrinsicRegistry::TargetIsIntrinsicOverloaded() {
++  return IsIntrinsicOverloadedFunc;
++}
++
++void TargetIntrinsicRegistry::RegisterTargetGetIntrinsicAttributes(
++    TargetGetIntrinsicAttributesFunc F) {
++  GetIntrinsicAttributesFunc = F;
++}
++
++TargetIntrinsicRegistry::TargetGetIntrinsicAttributesFunc
++TargetIntrinsicRegistry::TargetGetIntrinsicAttributes() {
++  return GetIntrinsicAttributesFunc;
++}
++
++void TargetIntrinsicRegistry::RegisterTargetDecodeIntrinsicInfo(
++    TargetDecodeIntrinsicInfoFunc F) {
++  DecodeIntrinsicInfoFunc = F;
++}
++
++TargetIntrinsicRegistry::TargetDecodeIntrinsicInfoFunc
++TargetIntrinsicRegistry::TargetDecodeIntrinsicInfo() {
++  return DecodeIntrinsicInfoFunc;
++}
+diff --git a/llvm/unittests/IR/TargetIntrinsicRegistryTest.cpp b/llvm/unittests/IR/TargetIntrinsicRegistryTest.cpp
+new file mode 100644
+index 000000000000..ce18ccd63b2a
+--- /dev/null
++++ b/llvm/unittests/IR/TargetIntrinsicRegistryTest.cpp
+@@ -0,0 +1,169 @@
++//===- TargetIntrinsicRegistryTest.cpp -----------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/IR/DerivedTypes.h"
++#include "llvm/IR/Function.h"
++#include "llvm/IR/Intrinsics.h"
++#include "llvm/IR/LLVMContext.h"
++#include "llvm/IR/Module.h"
++#include "llvm/IR/TargetIntrinsicRegistry.h"
++#include "gtest/gtest.h"
++
++using namespace llvm;
++
++namespace {
++
++constexpr Intrinsic::ID MockIntrinsicID = Intrinsic::num_intrinsics;
++constexpr Intrinsic::ID MockTargetExtIntrinsicID =
++    Intrinsic::num_intrinsics + 1;
++
++unsigned lookupMockIntrinsicID(StringRef Name) {
++  if (Name == "llvm.mock.foo")
++    return MockIntrinsicID;
++  if (Name == "llvm.mock.target.ext")
++    return MockTargetExtIntrinsicID;
++  return Intrinsic::not_intrinsic;
++}
++
++const char *getMockIntrinsicName(unsigned ID) {
++  if (ID == MockIntrinsicID)
++    return "llvm.mock.foo";
++  if (ID == MockTargetExtIntrinsicID)
++    return "llvm.mock.target.ext";
++  return nullptr;
++}
++
++bool isMockIntrinsicOverloaded(unsigned ID) {
++  EXPECT_TRUE(ID == MockIntrinsicID || ID == MockTargetExtIntrinsicID);
++  return false;
++}
++
++AttributeList getMockIntrinsicAttributes(LLVMContext &C, unsigned ID) {
++  EXPECT_TRUE(ID == MockIntrinsicID || ID == MockTargetExtIntrinsicID);
++  const Attribute::AttrKind Attrs[] = {Attribute::NoUnwind};
++  return AttributeList::get(C, AttributeList::FunctionIndex, Attrs);
++}
++
++bool decodeMockIntrinsicInfo(
++    unsigned ID, SmallVectorImpl<Intrinsic::IITDescriptor> &T) {
++  if (ID == MockIntrinsicID) {
++    T.push_back(Intrinsic::IITDescriptor::get(Intrinsic::IITDescriptor::Void,
++                                              0));
++    T.push_back(Intrinsic::IITDescriptor::get(
++        Intrinsic::IITDescriptor::Integer, 32));
++    return true;
++  }
++
++  if (ID == MockTargetExtIntrinsicID) {
++    T.push_back(Intrinsic::IITDescriptor::getTargetExt("mock.target.type"));
++    T.push_back(Intrinsic::IITDescriptor::getTargetExt("mock.target.type"));
++    return true;
++  }
++
++  return false;
++}
++
++struct ScopedMockTargetIntrinsicRegistry {
++  ScopedMockTargetIntrinsicRegistry() {
++    TargetIntrinsicRegistry::RegisterTargetLookupIntrinsicID(
++        lookupMockIntrinsicID);
++    TargetIntrinsicRegistry::RegisterTargetGetIntrinsicName(
++        getMockIntrinsicName);
++    TargetIntrinsicRegistry::RegisterTargetIsIntrinsicOverloaded(
++        isMockIntrinsicOverloaded);
++    TargetIntrinsicRegistry::RegisterTargetGetIntrinsicAttributes(
++        getMockIntrinsicAttributes);
++    TargetIntrinsicRegistry::RegisterTargetDecodeIntrinsicInfo(
++        decodeMockIntrinsicInfo);
++  }
++
++  ~ScopedMockTargetIntrinsicRegistry() {
++    TargetIntrinsicRegistry::RegisterTargetLookupIntrinsicID(nullptr);
++    TargetIntrinsicRegistry::RegisterTargetGetIntrinsicName(nullptr);
++    TargetIntrinsicRegistry::RegisterTargetIsIntrinsicOverloaded(nullptr);
++    TargetIntrinsicRegistry::RegisterTargetGetIntrinsicAttributes(nullptr);
++    TargetIntrinsicRegistry::RegisterTargetDecodeIntrinsicInfo(nullptr);
++  }
++};
++
++} // namespace
++
++TEST(TargetIntrinsicRegistryTest, LookupNameTypeAndAttributes) {
++  ScopedMockTargetIntrinsicRegistry Registry;
++
++  EXPECT_EQ(MockIntrinsicID,
++            Intrinsic::lookupIntrinsicID("llvm.mock.foo"));
++  EXPECT_EQ(StringRef("llvm.mock.foo"),
++            Intrinsic::getBaseName(MockIntrinsicID));
++  EXPECT_EQ(StringRef("llvm.mock.foo"), Intrinsic::getName(MockIntrinsicID));
++  EXPECT_FALSE(Intrinsic::isOverloaded(MockIntrinsicID));
++  EXPECT_FALSE(Intrinsic::hasPrettyPrintedArgs(MockIntrinsicID));
++  EXPECT_TRUE(Intrinsic::isTargetIntrinsic(MockIntrinsicID));
++
++  LLVMContext C;
++  FunctionType *FT = Intrinsic::getType(C, MockIntrinsicID);
++  ASSERT_TRUE(FT->getReturnType()->isVoidTy());
++  ASSERT_EQ(1u, FT->getNumParams());
++  EXPECT_TRUE(FT->getParamType(0)->isIntegerTy(32));
++
++  AttributeList Attrs = Intrinsic::getAttributes(C, MockIntrinsicID, FT);
++  EXPECT_TRUE(Attrs.getFnAttrs().hasAttribute(Attribute::NoUnwind));
++  EXPECT_TRUE(Intrinsic::getFnAttributes(C, MockIntrinsicID)
++                  .hasAttribute(Attribute::NoUnwind));
++
++  Module M("target-intrinsic-registry", C);
++  Function *F = Intrinsic::getOrInsertDeclaration(&M, MockIntrinsicID);
++  ASSERT_NE(nullptr, F);
++  EXPECT_EQ("llvm.mock.foo", F->getName());
++  EXPECT_EQ(MockIntrinsicID, F->getIntrinsicID());
++}
++
++TEST(TargetIntrinsicRegistryTest, LookupTargetOwnedNameTable) {
++  const char *Names[] = {"llvm.mock.bar", "llvm.mock.foo",
++                         "llvm.mock.foo.bar"};
++
++  EXPECT_EQ(0, Intrinsic::lookupLLVMIntrinsicByName(Names, "llvm.mock.bar"));
++  EXPECT_EQ(1, Intrinsic::lookupLLVMIntrinsicByName(Names, "llvm.mock.foo"));
++  EXPECT_EQ(2, Intrinsic::lookupLLVMIntrinsicByName(Names,
++                                                   "llvm.mock.foo.bar"));
++  EXPECT_EQ(1,
++            Intrinsic::lookupLLVMIntrinsicByName(Names, "llvm.mock.foo.i32"));
++  EXPECT_EQ(2, Intrinsic::lookupLLVMIntrinsicByName(
++                   Names, "llvm.mock.foo.bar.i32"));
++  EXPECT_EQ(-1, Intrinsic::lookupLLVMIntrinsicByName(Names, "llvm.mock"));
++}
++
++TEST(TargetIntrinsicRegistryTest, DecodesTargetOwnedIITDescriptors) {
++  ScopedMockTargetIntrinsicRegistry Registry;
++
++  EXPECT_EQ(MockTargetExtIntrinsicID,
++            Intrinsic::lookupIntrinsicID("llvm.mock.target.ext"));
++  EXPECT_EQ(StringRef("llvm.mock.target.ext"),
++            Intrinsic::getBaseName(MockTargetExtIntrinsicID));
++
++  LLVMContext C;
++  FunctionType *FT = Intrinsic::getType(C, MockTargetExtIntrinsicID);
++  auto *RetTy = dyn_cast<TargetExtType>(FT->getReturnType());
++  ASSERT_NE(nullptr, RetTy);
++  EXPECT_EQ("mock.target.type", RetTy->getName());
++  ASSERT_EQ(1u, FT->getNumParams());
++  auto *ArgTy = dyn_cast<TargetExtType>(FT->getParamType(0));
++  ASSERT_NE(nullptr, ArgTy);
++  EXPECT_EQ("mock.target.type", ArgTy->getName());
++
++  SmallVector<Type *> ArgTys;
++  EXPECT_TRUE(Intrinsic::getIntrinsicSignature(MockTargetExtIntrinsicID, FT,
++                                               ArgTys));
++
++  Module M("target-intrinsic-registry-target-ext", C);
++  Function *F = Intrinsic::getOrInsertDeclaration(&M,
++                                                  MockTargetExtIntrinsicID);
++  ASSERT_NE(nullptr, F);
++  EXPECT_EQ("llvm.mock.target.ext", F->getName());
++  EXPECT_EQ(MockTargetExtIntrinsicID, F->getIntrinsicID());
++}
