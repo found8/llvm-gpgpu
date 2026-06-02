@@ -1,0 +1,48 @@
+{
+  "version": 10,
+  "configurePresets": [
+    {
+      "name": "xtensa",
+      "generator": "Ninja",
+      "description": "linux with mold",
+      "binaryDir": "${sourceDir}/../build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INSTALL_PREFIX": "${sourceDir}/../build/install",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_SYSROOT": "/",
+        "CMAKE_INSTALL_RPATH_USE_LINK_PATH": true,
+        "LLVM_ENABLE_ASSERTIONS": true,
+        "LLVM_ENABLE_WARNINGS": true,
+        "LLVM_ENABLE_BINDINGS": false,
+        "LLVM_ENABLE_ZSTD": false,
+        "LLVM_ENABLE_ZLIB": false,
+        "LLVM_INCLUDE_DOCS": false,
+        "LLVM_INCLUDE_EXAMPLES": false,
+        "LLVM_INCLUDE_TESTS": false,
+        "LLVM_INCLUDE_TOOLS": true,
+        "LLVM_INCLUDE_UTILS": true,
+        "LLVM_INSTALL_UTILS": true,
+        "LLVM_INCLUDE_RUNTIMES": false,
+        "LLVM_INCLUDE_BENCHMARKS": false,
+        "LLVM_APPEND_VC_REV": false,
+        "LLVM_ENABLE_IDE": true,
+        "LLVM_TARGETS_TO_BUILD": "host;NVPTX;AMDGPU",
+        "LLVM_EXPERIMENTAL_TARGETS_TO_BUILD": "Xtensa",
+        "LLVM_ENABLE_PROJECTS": "mlir;lld",
+        "LLVM_EXTERNAL_XTENSA_SOURCE_DIR": "${sourceDir}/../../third_party/xtensa-llvm-target",
+        "MLIR_INCLUDE_TESTS": false,
+        "MLIR_ENABLE_BINDINGS_PYTHON": false
+      }
+    },
+    {
+      "name": "iree",
+      "inherits": "xtensa",
+      "cacheVariables": {
+        "LLVM_ENABLE_PROJECTS": "mlir;lld;clang"
+      }
+    }
+  ]
+}

@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 LLVM_PROJECT_DIR="${1:-${LLVM_PROJECT_DIR:-}}"
-BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build/llvm}"
+BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build}"
 XTENSA_TARGET_DIR="${XTENSA_TARGET_DIR:-${REPO_ROOT}/third_party/xtensa-llvm-target}"
 
 if [[ -z "${LLVM_PROJECT_DIR}" ]]; then
@@ -20,15 +20,10 @@ if [[ ! -f "${LLVM_PROJECT_DIR}/llvm/include/llvm/IR/TargetIntrinsicRegistry.h" 
   exit 1
 fi
 
-cmake -S "${LLVM_PROJECT_DIR}/llvm" -B "${BUILD_DIR}" -G Ninja \
-  -DLLVM_TARGETS_TO_BUILD=X86 \
-  -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=Xtensa \
-  -DLLVM_EXTERNAL_XTENSA_SOURCE_DIR="${XTENSA_TARGET_DIR}" \
-  -DLLVM_ENABLE_PROJECTS='mlir;lld;clang' \
-  -DLLVM_ENABLE_RUNTIMES='' \
-  -DCLANG_ENABLE_ARCMT=OFF \
-  -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
-  -DCLANG_INCLUDE_TESTS=OFF \
-  -DCMAKE_BUILD_TYPE=Release
+rm -f ${LLVM_PROJECT_DIR}/llvm/CMakePresets.json
+ln -s ${REPO_ROOT}/CMakePresets.json ${LLVM_PROJECT_DIR}/llvm/CMakePresets.json
+# cmake --preset xtensa -S ${LLVM_PROJECT_DIR}/llvm -B ${BUILD_DIR}
+cmake --preset xtensa -S ${LLVM_PROJECT_DIR}/llvm -B ${BUILD_DIR} -DCMAKE_LINKER_TYPE="MOLD"
+# cmake --build ${BUILD_DIR} --target all
 
 echo "configured LLVM build: ${BUILD_DIR}"
