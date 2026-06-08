@@ -6,8 +6,10 @@ BRANCH_NAME=work \
 
 ./scripts/apply-llvm-patch.sh llvm-project
 
-LLVM_PROJECT_DIR=llvm-project \
-  BUILD_DIR=llvm-project/build \
-  ./scripts/configure-llvm.sh llvm-project
+rm -f $PWD/llvm-project/llvm/CMakePresets.json
+ln -s $PWD/CMakePresets.json $PWD/llvm-project/llvm/CMakePresets.json
+
+cmake --preset xtensa -S $PWD/llvm-project/llvm -B $PWD/llvm-project/build
+# cmake --preset iree -S $PWD/llvm-project/llvm -B $PWD/llvm-project/build
 
 cmake --build $PWD/llvm-project/build --target all

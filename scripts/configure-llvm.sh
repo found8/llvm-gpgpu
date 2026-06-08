@@ -22,8 +22,7 @@ fi
 
 rm -f ${LLVM_PROJECT_DIR}/llvm/CMakePresets.json
 ln -s ${REPO_ROOT}/CMakePresets.json ${LLVM_PROJECT_DIR}/llvm/CMakePresets.json
-# cmake --preset xtensa -S ${LLVM_PROJECT_DIR}/llvm -B ${BUILD_DIR}
-cmake --preset xtensa -S ${LLVM_PROJECT_DIR}/llvm -B ${BUILD_DIR} -DCMAKE_LINKER_TYPE="MOLD"
+cmake --preset xtensa -S ${LLVM_PROJECT_DIR}/llvm -B ${BUILD_DIR}
 # cmake --build ${BUILD_DIR} --target all
 
 echo "configured LLVM build: ${BUILD_DIR}"
