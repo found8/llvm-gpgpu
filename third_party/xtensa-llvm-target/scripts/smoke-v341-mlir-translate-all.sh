@@ -13,22 +13,33 @@ if [[ -z "${LLVM_PROJECT_DIR}" ]]; then
   exit 64
 fi
 
-cmake -S "${LLVM_SOURCE_DIR}" -B "${BUILD_DIR}" -G Ninja \
-  -DLLVM_TARGETS_TO_BUILD=X86 \
-  -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=Xtensa \
-  -DLLVM_EXTERNAL_XTENSA_SOURCE_DIR="${XTENSA_TARGET_DIR}" \
-  -DLLVM_ENABLE_PROJECTS=mlir \
-  -DLLVM_ENABLE_RUNTIMES='' \
-  -DCMAKE_BUILD_TYPE=Release
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+  cmake -S "${LLVM_SOURCE_DIR}" -B "${BUILD_DIR}" -G Ninja \
+    -DLLVM_TARGETS_TO_BUILD=X86 \
+    -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=Xtensa \
+    -DLLVM_EXTERNAL_XTENSA_SOURCE_DIR="${XTENSA_TARGET_DIR}" \
+    -DLLVM_ENABLE_PROJECTS=mlir \
+    -DLLVM_ENABLE_RUNTIMES='' \
+    -DCMAKE_BUILD_TYPE=Release
 
-ninja -C "${BUILD_DIR}" mlir-translate FileCheck llvm-config
+  ninja -C "${BUILD_DIR}" mlir-translate FileCheck llvm-config
+fi
+
+for Tool in mlir-translate FileCheck llvm-config; do
+  if [[ ! -x "${BUILD_DIR}/bin/${Tool}" ]]; then
+    echo "missing ${BUILD_DIR}/bin/${Tool}; rerun without SKIP_BUILD=1" >&2
+    exit 66
+  fi
+done
 
 GEN_CPP="${BUILD_DIR}/xtensa-rj-translate-all-gen.cpp"
 GEN_EXE="${BUILD_DIR}/xtensa-rj-translate-all-gen"
 MLIR_INPUT="${BUILD_DIR}/xtensa-rj-translate-all.mlir"
 LLVM_IR="${BUILD_DIR}/xtensa-rj-translate-all.ll"
 EXPECTED_DTYPES="${BUILD_DIR}/xtensa-rj-translate-all-dtypes.expected"
+EXPECTED_STATS="${BUILD_DIR}/xtensa-rj-translate-all.stats"
 ALL_DTYPES="${BUILD_DIR}/xtensa-rj-translate-all-dtypes.generated"
+ALL_DTYPE_INFO="${BUILD_DIR}/xtensa-rj-translate-all-dtypes.generated.tsv"
 ACTUAL_DTYPES="${BUILD_DIR}/xtensa-rj-translate-all-dtypes.actual"
 CUSTOM_TYPE_INFO="${XTENSA_TARGET_DIR}/rj-vastai341/generated/TensilicaGenCustomTypeInfo.inc"
 
@@ -134,7 +145,7 @@ static void collectTargetExtTypes(Type *Ty, std::set<std::string> &Types) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 3)
+  if (argc != 4)
     return 64;
 
   LLVMInitializeXtensaTargetInfo();
@@ -155,11 +166,17 @@ int main(int argc, char **argv) {
     errs() << EC.message() << "\n";
     return 3;
   }
+  raw_fd_ostream Stats(argv[3], EC, sys::fs::OF_Text);
+  if (EC) {
+    errs() << EC.message() << "\n";
+    return 5;
+  }
 
   SmallVector<Type *, 4> OverloadTys{PointerType::get(C, 0),
                                      PointerType::get(C, 0)};
   std::set<std::string> TargetExtTypes;
   unsigned Count = 0;
+  unsigned Translated = 0;
   unsigned Overloaded = 0;
   unsigned CustomSignatureIntrinsics = 0;
 
@@ -183,8 +200,12 @@ int main(int argc, char **argv) {
     if (TargetExtTypes.size() != BeforeAll)
       ++CustomSignatureIntrinsics;
 
+    unsigned IntrinsicIndex = Count++;
+    if (IsOverloaded)
+      continue;
+
     std::string RetTy = mlirType(FT->getReturnType());
-    MLIR << "llvm.func @" << symbolName(Count, Name) << "(";
+    MLIR << "llvm.func @" << symbolName(IntrinsicIndex, Name) << "(";
     for (unsigned I = 0, E = FT->getNumParams(); I != E; ++I) {
       if (I)
         MLIR << ", ";
@@ -217,13 +238,21 @@ int main(int argc, char **argv) {
     else
       MLIR << "  llvm.return %0 : " << RetTy << "\n";
     MLIR << "}\n\n";
-    ++Count;
+    ++Translated;
   }
 
   for (const std::string &Name : TargetExtTypes)
     DTypes << Name << "\n";
 
-  outs() << "generated_intrinsics=" << Count << " overloaded=" << Overloaded
+  Stats << "generated_intrinsics=" << Count << "\n";
+  Stats << "translated_intrinsics=" << Translated << "\n";
+  Stats << "overloaded_intrinsics=" << Overloaded << "\n";
+  Stats << "custom_signature_intrinsics=" << CustomSignatureIntrinsics << "\n";
+  Stats << "unique_target_ext_types=" << TargetExtTypes.size() << "\n";
+
+  outs() << "generated_intrinsics=" << Count
+         << " translated_intrinsics=" << Translated
+         << " overloaded=" << Overloaded
          << " custom_signature_intrinsics=" << CustomSignatureIntrinsics
          << " unique_target_ext_types=" << TargetExtTypes.size() << "\n";
   return Count == 4820 ? 0 : 4;
@@ -233,48 +262,67 @@ CPP
 CXXFLAGS="$("${BUILD_DIR}/bin/llvm-config" --cxxflags)"
 LDFLAGS="$("${BUILD_DIR}/bin/llvm-config" --ldflags)"
 LLVMLIBS="$("${BUILD_DIR}/bin/llvm-config" --libs core support mc targetparser)"
+SYSTEM_LIBS="$("${BUILD_DIR}/bin/llvm-config" --system-libs)"
 ${CXX:-c++} ${CXXFLAGS} "${GEN_CPP}" ${LDFLAGS} \
   -Wl,--start-group "${BUILD_DIR}/lib/libLLVMXtensaInfo.a" ${LLVMLIBS} \
-  -Wl,--end-group -lz -ltinfo -ldl -lpthread -lm -o "${GEN_EXE}"
+  -Wl,--end-group ${SYSTEM_LIBS} -o "${GEN_EXE}"
 
-"${GEN_EXE}" "${MLIR_INPUT}" "${EXPECTED_DTYPES}"
+"${GEN_EXE}" "${MLIR_INPUT}" "${EXPECTED_DTYPES}" "${EXPECTED_STATS}"
 
 awk '/^[[:space:]]*\{[[:space:]]*[0-9]+,[[:space:]]*"_TIE_/ {
   line = $0
   sub(/^[^"]*"/, "", line)
-  sub(/".*/, "", line)
-  print line
-}' "${CUSTOM_TYPE_INFO}" | sort -u > "${ALL_DTYPES}"
+  name = line
+  sub(/".*/, "", name)
+  sub(/^[^,]*,[[:space:]]*/, "", line)
+  bitwidth = line
+  sub(/,.*/, "", bitwidth)
+  print name "\t" bitwidth
+}' "${CUSTOM_TYPE_INFO}" | sort -u > "${ALL_DTYPE_INFO}"
+cut -f1 "${ALL_DTYPE_INFO}" > "${ALL_DTYPES}"
 
 {
   echo "// Explicit coverage for every RJ generated custom dtype."
   echo
   Index=0
-  while IFS= read -r DType; do
+  while IFS=$'\t' read -r DType BitWidth; do
     Type='!llvm.target<"'${DType}'">'
+    IntType="i${BitWidth}"
     echo "llvm.func @xtensa_dtype_${Index}(%arg0: ${Type}) -> ${Type} {"
     echo "  llvm.return %arg0 : ${Type}"
     echo "}"
     echo
+    echo "llvm.func @xtensa_dtype_bitcast_${Index}(%arg0: ${Type}) -> ${Type} {"
+    echo "  %0 = llvm.bitcast %arg0 : ${Type} to ${IntType}"
+    echo "  %1 = llvm.bitcast %0 : ${IntType} to ${Type}"
+    echo "  llvm.return %1 : ${Type}"
+    echo "}"
+    echo
     Index=$((Index + 1))
-  done < "${ALL_DTYPES}"
+  done < "${ALL_DTYPE_INFO}"
 } >> "${MLIR_INPUT}"
 
 DTYPE_COUNT="$(wc -l < "${ALL_DTYPES}")"
+EXPECTED_CALLS="$(awk -F= '/^translated_intrinsics=/{print $2}' "${EXPECTED_STATS}")"
 "${BUILD_DIR}/bin/mlir-translate" -mlir-to-llvmir "${MLIR_INPUT}" > "${LLVM_IR}"
 
 CALLS="$(grep -cE 'call .*@llvm\.Tensilica\.' "${LLVM_IR}")"
 DEFS="$(grep -cE '^define ' "${LLVM_IR}")"
+BITCASTS="$(grep -cE 'bitcast .*target\("_TIE_' "${LLVM_IR}")"
 grep -o 'target("_TIE_[^"]*")' "${LLVM_IR}" |
   sed 's/^target("//;s/")$//' |
   sort -u > "${ACTUAL_DTYPES}"
 
-if [[ "${CALLS}" -ne 4820 ]]; then
-  echo "expected 4820 translated Xtensa intrinsic calls, got ${CALLS}" >&2
+if [[ "${CALLS}" -ne "${EXPECTED_CALLS}" ]]; then
+  echo "expected ${EXPECTED_CALLS} translated Xtensa intrinsic calls, got ${CALLS}" >&2
   exit 1
 fi
-if [[ "${DEFS}" -ne $((4820 + DTYPE_COUNT)) ]]; then
-  echo "expected $((4820 + DTYPE_COUNT)) generated wrapper functions, got ${DEFS}" >&2
+if [[ "${DEFS}" -ne $((EXPECTED_CALLS + DTYPE_COUNT * 2)) ]]; then
+  echo "expected $((EXPECTED_CALLS + DTYPE_COUNT * 2)) generated wrapper functions, got ${DEFS}" >&2
+  exit 1
+fi
+if [[ "${BITCASTS}" -ne $((DTYPE_COUNT * 2)) ]]; then
+  echo "expected $((DTYPE_COUNT * 2)) generated dtype bitcasts, got ${BITCASTS}" >&2
   exit 1
 fi
 if ! diff -u "${ALL_DTYPES}" "${ACTUAL_DTYPES}"; then

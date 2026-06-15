@@ -1,5 +1,5 @@
 diff --git a/llvm/CMakeLists.txt b/llvm/CMakeLists.txt
-index 420774b629b8..47d0b4f15f15 100644
+index 420774b62..47d0b4f15 100644
 --- a/llvm/CMakeLists.txt
 +++ b/llvm/CMakeLists.txt
 @@ -1090,7 +1090,12 @@ set(LLVM_ENUM_DISASSEMBLERS "")
@@ -24,8 +24,31 @@ index 420774b629b8..47d0b4f15f15 100644
      set(LLVM_HAS_${T_UPPER}_TARGET 1)
    endif()
  
+diff --git a/llvm/include/llvm/IR/DerivedTypes.h b/llvm/include/llvm/IR/DerivedTypes.h
+index b22177c9e..abf6d7222 100644
+--- a/llvm/include/llvm/IR/DerivedTypes.h
++++ b/llvm/include/llvm/IR/DerivedTypes.h
+@@ -852,6 +852,8 @@ public:
+     // This type can only be used in intrinsic arguments and return values.
+     /// In particular, it cannot be used in select and phi instructions.
+     IsTokenLike = 1U << 4,
++    /// This type may be bitcast to and from same-sized first-class types.
++    CanBitCast = 1U << 5,
+   };
+ 
+   /// Returns true if the target extension type contains the given property.
+@@ -860,7 +862,8 @@ public:
+   /// Returns an underlying layout type for the target extension type. This
+   /// type can be used to query size and alignment information, if it is
+   /// appropriate (although note that the layout type may also be void). It is
+-  /// not legal to bitcast between this type and the layout type, however.
++  /// not legal to bitcast between this type and the layout type unless the
++  /// target extension type has the CanBitCast property.
+   LLVM_ABI Type *getLayoutType() const;
+ 
+   /// Methods for support type inquiry through isa, cast, and dyn_cast.
 diff --git a/llvm/include/llvm/IR/Intrinsics.h b/llvm/include/llvm/IR/Intrinsics.h
-index 5aecec9fd592..31b7ce78ded7 100644
+index 5aecec9fd..31b7ce78d 100644
 --- a/llvm/include/llvm/IR/Intrinsics.h
 +++ b/llvm/include/llvm/IR/Intrinsics.h
 @@ -91,6 +91,12 @@ namespace Intrinsic {
@@ -71,7 +94,7 @@ index 5aecec9fd592..31b7ce78ded7 100644
  
    /// Return the IIT table descriptor for the specified intrinsic into an array
 diff --git a/llvm/lib/IR/CMakeLists.txt b/llvm/lib/IR/CMakeLists.txt
-index 08bac979d4c9..38f43d7028c5 100644
+index 08bac979d..38f43d702 100644
 --- a/llvm/lib/IR/CMakeLists.txt
 +++ b/llvm/lib/IR/CMakeLists.txt
 @@ -68,6 +68,7 @@ add_llvm_component_library(LLVMCore
@@ -83,7 +106,7 @@ index 08bac979d4c9..38f43d7028c5 100644
    TypedPointerType.cpp
    TypeFinder.cpp
 diff --git a/llvm/lib/IR/Intrinsics.cpp b/llvm/lib/IR/Intrinsics.cpp
-index 186bd1edb8c5..6354b34e606f 100644
+index 186bd1edb..6354b34e6 100644
 --- a/llvm/lib/IR/Intrinsics.cpp
 +++ b/llvm/lib/IR/Intrinsics.cpp
 @@ -33,7 +33,10 @@
@@ -305,8 +328,49 @@ index 186bd1edb8c5..6354b34e606f 100644
    case IITDescriptor::Vector: {
      VectorType *VT = dyn_cast<VectorType>(Ty);
      return !VT || VT->getElementCount() != D.Vector_Width ||
+diff --git a/llvm/lib/IR/Type.cpp b/llvm/lib/IR/Type.cpp
+index 299d07b81..fb9143f45 100644
+--- a/llvm/lib/IR/Type.cpp
++++ b/llvm/lib/IR/Type.cpp
+@@ -21,6 +21,7 @@
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DerivedTypes.h"
+ #include "llvm/IR/LLVMContext.h"
++#include "llvm/IR/TargetIntrinsicRegistry.h"
+ #include "llvm/IR/Value.h"
+ #include "llvm/Support/Casting.h"
+ #include "llvm/Support/Error.h"
+@@ -222,6 +223,12 @@ TypeSize Type::getPrimitiveSizeInBits() const {
+     assert(!ETS.isScalable() && "Vector type should have fixed-width elements");
+     return {ETS.getFixedValue() * EC.getKnownMinValue(), EC.isScalable()};
+   }
++  case Type::TargetExtTyID: {
++    const auto *TTy = cast<TargetExtType>(this);
++    if (!TTy->hasProperty(TargetExtType::CanBitCast))
++      return TypeSize::getFixed(0);
++    return TTy->getLayoutType()->getPrimitiveSizeInBits();
++  }
+   default:
+     return TypeSize::getFixed(0);
+   }
+@@ -1059,6 +1066,15 @@ static TargetTypeInfo getTargetTypeInfo(const TargetExtType *Ty) {
+                           TargetExtType::CanBeVectorElement);
+   }
+ 
++  if (auto GetExtTypeInfo = TargetIntrinsicRegistry::TargetGetExtTypeInfo()) {
++    Type *LayoutType = nullptr;
++    uint64_t Properties = 0;
++    if (GetExtTypeInfo(Ty, LayoutType, Properties)) {
++      assert(LayoutType && "target extension type info missing layout type");
++      return TargetTypeInfo(LayoutType, Properties);
++    }
++  }
++
+   return TargetTypeInfo(Type::getVoidTy(C));
+ }
+ 
 diff --git a/llvm/lib/Target/CMakeLists.txt b/llvm/lib/Target/CMakeLists.txt
-index bcc13f942bf9..b28d82f055c8 100644
+index bcc13f942..b28d82f05 100644
 --- a/llvm/lib/Target/CMakeLists.txt
 +++ b/llvm/lib/Target/CMakeLists.txt
 @@ -33,7 +33,14 @@ endif()
@@ -326,7 +390,7 @@ index bcc13f942bf9..b28d82f055c8 100644
  
  # Currently we do not allow libraries from lib to reference targets directly.
 diff --git a/llvm/unittests/IR/CMakeLists.txt b/llvm/unittests/IR/CMakeLists.txt
-index d62ce66ef9d3..adef0a86dc5b 100644
+index d62ce66ef..adef0a86d 100644
 --- a/llvm/unittests/IR/CMakeLists.txt
 +++ b/llvm/unittests/IR/CMakeLists.txt
 @@ -44,6 +44,7 @@ add_llvm_unittest(IRTests
@@ -338,7 +402,7 @@ index d62ce66ef9d3..adef0a86dc5b 100644
    TimePassesTest.cpp
    TypesTest.cpp
 diff --git a/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp b/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp
-index 5a2b2f89d558..450d54caf171 100644
+index 5a2b2f89d..450d54caf 100644
 --- a/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp
 +++ b/llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp
 @@ -778,6 +778,11 @@ AttributeList Intrinsic::getAttributes(LLVMContext &C, ID id,
@@ -366,7 +430,7 @@ index 5a2b2f89d558..450d54caf171 100644
    if (FnAttrID == {})
      return AttributeSet();
 diff --git a/mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp b/mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp
-index 705d07d3e6c4..fc6c04b38bfd 100644
+index 705d07d3e..fc6c04b38 100644
 --- a/mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp
 +++ b/mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp
 @@ -275,6 +275,9 @@ static Type dispatchParse(AsmParser &parser, bool allowAny = true) {
@@ -380,7 +444,7 @@ index 705d07d3e6c4..fc6c04b38bfd 100644
          parser.emitError(keyLoc) << "unknown LLVM type: " << key;
          return Type();
 diff --git a/mlir/tools/mlir-translate/CMakeLists.txt b/mlir/tools/mlir-translate/CMakeLists.txt
-index b356e04bb1dc..0658125f9966 100644
+index b356e04bb..0658125f9 100644
 --- a/mlir/tools/mlir-translate/CMakeLists.txt
 +++ b/mlir/tools/mlir-translate/CMakeLists.txt
 @@ -1,4 +1,5 @@
@@ -390,7 +454,7 @@ index b356e04bb1dc..0658125f9966 100644
    )
  
 diff --git a/mlir/tools/mlir-translate/mlir-translate.cpp b/mlir/tools/mlir-translate/mlir-translate.cpp
-index 9d2dd88d9488..ca8af51722b0 100644
+index 9d2dd88d9..ca8af5172 100644
 --- a/mlir/tools/mlir-translate/mlir-translate.cpp
 +++ b/mlir/tools/mlir-translate/mlir-translate.cpp
 @@ -14,6 +14,7 @@
@@ -411,10 +475,10 @@ index 9d2dd88d9488..ca8af51722b0 100644
    return failed(mlirTranslateMain(argc, argv, "MLIR Translation Testing Tool"));
 diff --git a/llvm/include/llvm/IR/TargetIntrinsicRegistry.h b/llvm/include/llvm/IR/TargetIntrinsicRegistry.h
 new file mode 100644
-index 000000000000..770ea3e25000
+index 000000000..ece474290
 --- /dev/null
 +++ b/llvm/include/llvm/IR/TargetIntrinsicRegistry.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,72 @@
 +//===- TargetIntrinsicRegistry.h - Target intrinsic extension ---*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -439,6 +503,8 @@ index 000000000000..770ea3e25000
 +namespace llvm {
 +
 +class LLVMContext;
++class TargetExtType;
++class Type;
 +
 +class TargetIntrinsicRegistry {
 +public:
@@ -449,6 +515,8 @@ index 000000000000..770ea3e25000
 +                                                             unsigned);
 +  using TargetDecodeIntrinsicInfoFunc =
 +      bool (*)(unsigned, SmallVectorImpl<Intrinsic::IITDescriptor> &);
++  using TargetGetExtTypeInfoFunc =
++      bool (*)(const TargetExtType *, Type *&, uint64_t &);
 +
 +  static void RegisterTargetLookupIntrinsicID(TargetLookupIntrinsicIDFunc F);
 +  static TargetLookupIntrinsicIDFunc TargetLookupIntrinsicID();
@@ -468,12 +536,16 @@ index 000000000000..770ea3e25000
 +  RegisterTargetDecodeIntrinsicInfo(TargetDecodeIntrinsicInfoFunc F);
 +  static TargetDecodeIntrinsicInfoFunc TargetDecodeIntrinsicInfo();
 +
++  static void RegisterTargetGetExtTypeInfo(TargetGetExtTypeInfoFunc F);
++  static TargetGetExtTypeInfoFunc TargetGetExtTypeInfo();
++
 +private:
 +  static TargetLookupIntrinsicIDFunc LookupIntrinsicIDFunc;
 +  static TargetGetIntrinsicNameFunc GetIntrinsicNameFunc;
 +  static TargetIsIntrinsicOverloadedFunc IsIntrinsicOverloadedFunc;
 +  static TargetGetIntrinsicAttributesFunc GetIntrinsicAttributesFunc;
 +  static TargetDecodeIntrinsicInfoFunc DecodeIntrinsicInfoFunc;
++  static TargetGetExtTypeInfoFunc GetExtTypeInfoFunc;
 +};
 +
 +} // namespace llvm
@@ -481,10 +553,10 @@ index 000000000000..770ea3e25000
 +#endif // LLVM_IR_TARGETINTRINSICREGISTRY_H
 diff --git a/llvm/lib/IR/TargetIntrinsicRegistry.cpp b/llvm/lib/IR/TargetIntrinsicRegistry.cpp
 new file mode 100644
-index 000000000000..8e8ccfc90083
+index 000000000..9679967ca
 --- /dev/null
 +++ b/llvm/lib/IR/TargetIntrinsicRegistry.cpp
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,84 @@
 +//===- TargetIntrinsicRegistry.cpp - Target intrinsic extension -----------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -507,6 +579,8 @@ index 000000000000..8e8ccfc90083
 +    TargetIntrinsicRegistry::GetIntrinsicAttributesFunc = nullptr;
 +TargetIntrinsicRegistry::TargetDecodeIntrinsicInfoFunc
 +    TargetIntrinsicRegistry::DecodeIntrinsicInfoFunc = nullptr;
++TargetIntrinsicRegistry::TargetGetExtTypeInfoFunc
++    TargetIntrinsicRegistry::GetExtTypeInfoFunc = nullptr;
 +
 +void TargetIntrinsicRegistry::RegisterTargetLookupIntrinsicID(
 +    TargetLookupIntrinsicIDFunc F) {
@@ -557,12 +631,22 @@ index 000000000000..8e8ccfc90083
 +TargetIntrinsicRegistry::TargetDecodeIntrinsicInfo() {
 +  return DecodeIntrinsicInfoFunc;
 +}
++
++void TargetIntrinsicRegistry::RegisterTargetGetExtTypeInfo(
++    TargetGetExtTypeInfoFunc F) {
++  GetExtTypeInfoFunc = F;
++}
++
++TargetIntrinsicRegistry::TargetGetExtTypeInfoFunc
++TargetIntrinsicRegistry::TargetGetExtTypeInfo() {
++  return GetExtTypeInfoFunc;
++}
 diff --git a/llvm/unittests/IR/TargetIntrinsicRegistryTest.cpp b/llvm/unittests/IR/TargetIntrinsicRegistryTest.cpp
 new file mode 100644
-index 000000000000..ce18ccd63b2a
+index 000000000..3fbedd1fd
 --- /dev/null
 +++ b/llvm/unittests/IR/TargetIntrinsicRegistryTest.cpp
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,198 @@
 +//===- TargetIntrinsicRegistryTest.cpp -----------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -633,6 +717,16 @@ index 000000000000..ce18ccd63b2a
 +  return false;
 +}
 +
++bool getMockTargetExtTypeInfo(const TargetExtType *Ty, Type *&LayoutType,
++                              uint64_t &Properties) {
++  if (Ty->getName() != "mock.target.type")
++    return false;
++
++  LayoutType = Type::getInt32Ty(Ty->getContext());
++  Properties = TargetExtType::CanBeLocal | TargetExtType::CanBitCast;
++  return true;
++}
++
 +struct ScopedMockTargetIntrinsicRegistry {
 +  ScopedMockTargetIntrinsicRegistry() {
 +    TargetIntrinsicRegistry::RegisterTargetLookupIntrinsicID(
@@ -645,6 +739,8 @@ index 000000000000..ce18ccd63b2a
 +        getMockIntrinsicAttributes);
 +    TargetIntrinsicRegistry::RegisterTargetDecodeIntrinsicInfo(
 +        decodeMockIntrinsicInfo);
++    TargetIntrinsicRegistry::RegisterTargetGetExtTypeInfo(
++        getMockTargetExtTypeInfo);
 +  }
 +
 +  ~ScopedMockTargetIntrinsicRegistry() {
@@ -653,6 +749,7 @@ index 000000000000..ce18ccd63b2a
 +    TargetIntrinsicRegistry::RegisterTargetIsIntrinsicOverloaded(nullptr);
 +    TargetIntrinsicRegistry::RegisterTargetGetIntrinsicAttributes(nullptr);
 +    TargetIntrinsicRegistry::RegisterTargetDecodeIntrinsicInfo(nullptr);
++    TargetIntrinsicRegistry::RegisterTargetGetExtTypeInfo(nullptr);
 +  }
 +};
 +
@@ -731,4 +828,20 @@ index 000000000000..ce18ccd63b2a
 +  ASSERT_NE(nullptr, F);
 +  EXPECT_EQ("llvm.mock.target.ext", F->getName());
 +  EXPECT_EQ(MockTargetExtIntrinsicID, F->getIntrinsicID());
++}
++
++TEST(TargetIntrinsicRegistryTest, ProvidesTargetExtTypeInfo) {
++  ScopedMockTargetIntrinsicRegistry Registry;
++
++  LLVMContext C;
++  auto *Ty = TargetExtType::get(C, "mock.target.type");
++  EXPECT_TRUE(Ty->getLayoutType()->isIntegerTy(32));
++  EXPECT_TRUE(Ty->hasProperty(TargetExtType::CanBeLocal));
++  EXPECT_TRUE(Ty->hasProperty(TargetExtType::CanBitCast));
++  EXPECT_EQ(32u, Ty->getPrimitiveSizeInBits().getFixedValue());
++
++  auto *UnknownTy = TargetExtType::get(C, "mock.unknown.type");
++  EXPECT_TRUE(UnknownTy->getLayoutType()->isVoidTy());
++  EXPECT_FALSE(UnknownTy->hasProperty(TargetExtType::CanBitCast));
++  EXPECT_EQ(0u, UnknownTy->getPrimitiveSizeInBits().getFixedValue());
 +}

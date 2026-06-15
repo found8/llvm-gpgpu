@@ -12,7 +12,9 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
 #include "llvm/IR/Attributes.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/TargetIntrinsicRegistry.h"
 #include "llvm/Support/MathExtras.h"
 #include <iterator>
@@ -83,6 +85,28 @@ static const char *getCustomTypeName(unsigned ID) {
     return nullptr;
   assert(CustomTypeInfos[ID].ID == ID && "custom type IDs must be dense");
   return CustomTypeInfos[ID].Name;
+}
+
+static const XtensaCustomTypeInfo *lookupCustomTypeInfo(StringRef Name) {
+  for (const XtensaCustomTypeInfo &Info : CustomTypeInfos)
+    if (Name == Info.Name)
+      return &Info;
+  return nullptr;
+}
+
+static bool getTargetExtTypeInfo(const TargetExtType *Ty, Type *&LayoutType,
+                                 uint64_t &Properties) {
+  if (Ty->getNumTypeParameters() != 0 || Ty->getNumIntParameters() != 0)
+    return false;
+
+  const XtensaCustomTypeInfo *Info = lookupCustomTypeInfo(Ty->getName());
+  if (!Info)
+    return false;
+
+  LayoutType = IntegerType::get(Ty->getContext(), Info->BitWidth);
+  Properties = TargetExtType::HasZeroInit | TargetExtType::CanBeGlobal |
+               TargetExtType::CanBeLocal | TargetExtType::CanBitCast;
+  return true;
 }
 
 static unsigned lookupIntrinsicID(StringRef Name) {
@@ -527,4 +551,5 @@ void llvm::initializeXtensaRJIntrinsicInfo() {
       getIntrinsicAttributes);
   TargetIntrinsicRegistry::RegisterTargetDecodeIntrinsicInfo(
       decodeIntrinsicInfo);
+  TargetIntrinsicRegistry::RegisterTargetGetExtTypeInfo(getTargetExtTypeInfo);
 }
