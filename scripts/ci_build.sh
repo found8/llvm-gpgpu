@@ -1,9 +1,8 @@
-if [[ ! -d llvm-project-raw/.git ]]; then
-  git clone git@192.168.20.70:ai-infra/llvm-project.git llvm-project-raw --depth 1000
-fi
+# git clone git@192.168.20.70:ai-infra/llvm-project.git llvm-project-raw
+git clone git@192.168.20.70:ai-infra/llvm-project.git llvm-project-raw --depth 1000
 
 BRANCH_NAME=work \
-  ./scripts/create-dev-worktree.sh ./llvm-project-raw ./llvm-project
+  ./scripts/create-dev-worktree.sh ./llvm-project-raw ../llvm-project
 
 ./scripts/apply-llvm-patch.sh llvm-project
 
